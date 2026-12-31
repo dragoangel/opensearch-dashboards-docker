@@ -1,0 +1,234 @@
+From 2d97d589385012e06f31e53979b2b46d1284c1f2 Mon Sep 17 00:00:00 2001
+From: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 13:32:08 +0100
+Subject: [PATCH 1/2] fix(data): show the DQL query editor in Visualize and
+ VisBuilder
+
+Visualize and VisBuilder rendered the legacy query bar even with query
+enhancements enabled, so DQL had no field or value suggestions there.
+Enable the query editor for both apps. Their query has no dataset, so
+suggestions fall back to the index pattern the app passes to the search
+bar. The query status in the editor footer is shown only when the app
+provides one, as only Discover does.
+
+Signed-off-by: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+---
+ .../language_service/lib/dql_language.ts      |  2 +-
+ .../public/ui/query_editor/query_editor.tsx   | 15 +++-
+ .../query_editor_top_row.test.tsx             | 87 ++++++++++++++++++-
+ .../ui/query_editor/query_editor_top_row.tsx  |  1 +
+ 4 files changed, 101 insertions(+), 4 deletions(-)
+
+diff --git a/src/plugins/data/public/query/query_string/language_service/lib/dql_language.ts b/src/plugins/data/public/query/query_string/language_service/lib/dql_language.ts
+index e0399b27519f..7fcd55ce9df9 100644
+--- a/src/plugins/data/public/query/query_string/language_service/lib/dql_language.ts
++++ b/src/plugins/data/public/query/query_string/language_service/lib/dql_language.ts
+@@ -26,7 +26,7 @@ export const getDQLLanguageConfig = (
+       }),
+       url: 'https://opensearch.org/docs/latest/query-dsl/full-text/query-string/',
+     },
+-    editorSupportedAppNames: ['discover'],
++    editorSupportedAppNames: ['discover', 'visualize', 'vis-builder'],
+     supportedAppNames: ['discover', 'dashboards', 'visualize', 'data-explorer', 'vis-builder', '*'],
+     sampleQueries: [
+       {
+diff --git a/src/plugins/data/public/ui/query_editor/query_editor.tsx b/src/plugins/data/public/ui/query_editor/query_editor.tsx
+index 084630640355..f516161ec8e5 100644
+--- a/src/plugins/data/public/ui/query_editor/query_editor.tsx
++++ b/src/plugins/data/public/ui/query_editor/query_editor.tsx
+@@ -19,6 +19,8 @@ import React, { useEffect, useRef, useState } from 'react';
+ import { monaco, PPLValidationContext, PPLLintContext, revalidatePPLModel } from '@osd/monaco';
+ import {
+   IDataPluginServices,
++  IIndexPattern,
++  IndexPattern,
+   Query,
+   TimeRange,
+   QueryControls,
+@@ -92,6 +94,7 @@ export interface QueryEditorProps {
+   prepend?: React.ComponentProps<typeof EuiCompressedFieldText>['prepend'];
+   savedQueryManagement?: any;
+   queryStatus?: QueryStatus;
++  indexPatterns?: Array<IIndexPattern | string>;
+ }
+ 
+ interface Props extends QueryEditorProps {
+@@ -151,6 +154,10 @@ export const QueryEditorUI: React.FC<Props> = (props) => {
+     queryRef.current = query;
+   }, [query]);
+ 
++  // suggestions use it when the query has no dataset, as in Visualize and VisBuilder
++  const indexPatternsRef = useRef(props.indexPatterns);
++  indexPatternsRef.current = props.indexPatterns;
++
+   const persistedLogRef = useRef<PersistedLog>(
+     props.persistedLog ||
+       getQueryLog(services.uiSettings, services.storage, services.appName, query.language)
+@@ -548,6 +555,10 @@ export const QueryEditorUI: React.FC<Props> = (props) => {
+         // exist as a saved object. Gracefully degrade — keyword suggestions
+         // still work without an index pattern.
+       }
++    } else {
++      indexPattern = indexPatternsRef.current?.find(
++        (pattern): pattern is IndexPattern => typeof pattern !== 'string'
++      );
+     }
+ 
+     const language = getEffectiveLanguageForAutoComplete(queryRef.current.language, currentAppId);
+@@ -668,7 +679,7 @@ export const QueryEditorUI: React.FC<Props> = (props) => {
+         >
+           {query.dataset?.timeFieldName || ''}
+         </EuiText>,
+-        <QueryResult queryStatus={props.queryStatus!} />,
++        props.queryStatus && <QueryResult queryStatus={props.queryStatus} />,
+       ],
+       end: [
+         <EuiButtonEmpty
+@@ -741,7 +752,7 @@ export const QueryEditorUI: React.FC<Props> = (props) => {
+         >
+           {query.dataset?.timeFieldName || ''}
+         </EuiText>,
+-        <QueryResult queryStatus={props.queryStatus!} />,
++        props.queryStatus && <QueryResult queryStatus={props.queryStatus} />,
+       ],
+       end: [
+         <EuiButtonEmpty
+diff --git a/src/plugins/data/public/ui/query_editor/query_editor_top_row.test.tsx b/src/plugins/data/public/ui/query_editor/query_editor_top_row.test.tsx
+index fdd8980a63e0..4eeb6162cb30 100644
+--- a/src/plugins/data/public/ui/query_editor/query_editor_top_row.test.tsx
++++ b/src/plugins/data/public/ui/query_editor/query_editor_top_row.test.tsx
+@@ -11,11 +11,13 @@ import { createEditor, DQLBody, QueryEditorTopRow, SingleLineInput } from '../';
+ import { coreMock } from '../../../../../core/public/mocks';
+ import { Query, UI_SETTINGS } from '../../../common';
+ import { dataPluginMock } from '../../mocks';
+-import { DatasetTypeConfig, LanguageConfig } from '../../query';
++import { DatasetTypeConfig, LanguageConfig, QueryResult, ResultStatus } from '../../query';
+ import { datasetServiceMock } from '../../query/query_string/dataset_service/dataset_service.mock';
+ import { getQueryService } from '../../services';
+ 
+ const startMock = coreMock.createStart();
++// the instance the editor modules hold, before any jest.resetModules()
++const osdMonacoMock = jest.requireMock('@osd/monaco');
+ 
+ jest.mock('../../services', () => ({
+   getQueryService: jest.fn(),
+@@ -492,4 +494,87 @@ describe('QueryEditorTopRow', () => {
+       expect(cancelButton).toHaveClass('osdQueryEditor__cancelButton');
+     });
+   });
++
++  describe('Query editor without a dataset, as in Visualize', () => {
++    const query: Query = { query: '', language: 'capturing-language' };
++    const editorProps: any[] = [];
++    const CapturingEditor = (props: any) => {
++      if (props.provideCompletionItems) editorProps.push(props);
++      return null;
++    };
++    const getFooterQueryResults = () =>
++      editorProps[editorProps.length - 1].footerItems.start.filter(
++        (item: any) => item?.type === QueryResult
++      );
++
++    const getSetting = startMock.uiSettings.get.getMockImplementation()!;
++
++    beforeEach(() => {
++      editorProps.length = 0;
++      // effects of the editor that these tests do not cover
++      osdMonacoMock.getBundledCatalog = () => [];
++      startMock.uiSettings.get.mockImplementation((key: string) => {
++        try {
++          return getSetting(key);
++        } catch {
++          return undefined;
++        }
++      });
++      const languageService = dataPlugin.query.queryString.getLanguageService();
++      (languageService as any).isLanguageSupportedForDataset = () => true;
++      languageService.registerLanguage({
++        id: 'capturing-language',
++        title: 'Capturing Language',
++        search: {} as any,
++        getQueryString: jest.fn(),
++        editor: createEditor(CapturingEditor, CapturingEditor, [], CapturingEditor),
++        fields: {},
++        showDocLinks: true,
++        editorSupportedAppNames: ['discover'],
++      });
++      dataPlugin.query.queryString.getQuery = jest.fn().mockReturnValue(query);
++    });
++
++    afterEach(() => {
++      startMock.uiSettings.get.mockImplementation(getSetting);
++    });
++
++    it('Should show the query result only with a query status', async () => {
++      const { rerender } = render(wrapQueryEditorTopRowInContext({ query, showQueryEditor: true }));
++      await waitFor(() => expect(editorProps).not.toHaveLength(0));
++      expect(getFooterQueryResults()).toHaveLength(0);
++
++      rerender(
++        wrapQueryEditorTopRowInContext({
++          query,
++          showQueryEditor: true,
++          queryStatus: { status: ResultStatus.READY },
++        })
++      );
++      expect(getFooterQueryResults()).toHaveLength(1);
++    });
++
++    it('Should suggest fields of the index pattern of the search bar', async () => {
++      const indexPattern = { id: 'logs', title: 'logs-*', fields: [] };
++      render(
++        wrapQueryEditorTopRowInContext({
++          query,
++          showQueryEditor: true,
++          indexPatterns: ['other-*', indexPattern],
++        })
++      );
++      await waitFor(() => expect(editorProps).not.toHaveLength(0));
++
++      await editorProps[editorProps.length - 1].provideCompletionItems(
++        { getOffsetAt: () => 0, getWordUntilPosition: () => ({ startColumn: 1, endColumn: 1 }) },
++        { lineNumber: 1, column: 1 },
++        {},
++        { isCancellationRequested: false }
++      );
++
++      expect(dataPlugin.autocomplete.getQuerySuggestions).toHaveBeenCalledWith(
++        expect.objectContaining({ indexPattern })
++      );
++    });
++  });
+ });
+diff --git a/src/plugins/data/public/ui/query_editor/query_editor_top_row.tsx b/src/plugins/data/public/ui/query_editor/query_editor_top_row.tsx
+index e7d9db11a66a..bdb0c2d2bd1c 100644
+--- a/src/plugins/data/public/ui/query_editor/query_editor_top_row.tsx
++++ b/src/plugins/data/public/ui/query_editor/query_editor_top_row.tsx
+@@ -246,6 +246,7 @@ export default function QueryEditorTopRow({
+           filterBar={props.filterBar}
+           savedQueryManagement={props.savedQueryManagement}
+           queryStatus={props.queryStatus}
++          indexPatterns={props.indexPatterns}
+         />
+       </EuiFlexItem>
+     );
+
+From 30703f4ec97f638a1b3eb7b220598f2b31575b31 Mon Sep 17 00:00:00 2001
+From: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 13:43:07 +0100
+Subject: [PATCH 2/2] Add changelog fragment for #13378
+
+Signed-off-by: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+---
+ changelogs/fragments/13378.yml | 2 ++
+ 1 file changed, 2 insertions(+)
+ create mode 100644 changelogs/fragments/13378.yml
+
+diff --git a/changelogs/fragments/13378.yml b/changelogs/fragments/13378.yml
+new file mode 100644
+index 000000000000..71c5251f0e69
+--- /dev/null
++++ b/changelogs/fragments/13378.yml
+@@ -0,0 +1,2 @@
++fix:
++- Show the DQL query editor with suggestions in Visualize and VisBuilder ([#13378](https://github.com/opensearch-project/OpenSearch-Dashboards/pull/13378))

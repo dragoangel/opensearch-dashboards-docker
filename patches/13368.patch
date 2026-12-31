@@ -1,0 +1,196 @@
+From 7e9e01c0ed347b1864a6ebaf3f828e30dd695381 Mon Sep 17 00:00:00 2001
+From: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:49:09 +0100
+Subject: [PATCH 1/2] feat(discover): visualize a text field through its
+ keyword multi-field
+
+A text field with a keyword multi-field (the default dynamic mapping)
+could not be visualized from its Discover details popover, and the
+aggregatable multi-field is hidden as missing because it has no value
+in _source.
+
+When a field is not visualizable, the popover now offers Visualize
+through its visualizable multi-field (`subType.multi.parent`). The top
+values and the rest of the popover still come from the parent field.
+
+Resolves #13365
+
+Signed-off-by: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+---
+ .../sidebar/discover_field_details.test.tsx   | 53 +++++++++++++++++++
+ .../sidebar/discover_field_details.tsx        | 23 +++++---
+ .../sidebar/lib/visualize_trigger_utils.ts    | 15 +++++-
+ 3 files changed, 83 insertions(+), 8 deletions(-)
+
+diff --git a/src/plugins/discover/public/application/components/sidebar/discover_field_details.test.tsx b/src/plugins/discover/public/application/components/sidebar/discover_field_details.test.tsx
+index a9edb73169c4..8bf5507f79c6 100644
+--- a/src/plugins/discover/public/application/components/sidebar/discover_field_details.test.tsx
++++ b/src/plugins/discover/public/application/components/sidebar/discover_field_details.test.tsx
+@@ -286,6 +286,59 @@ describe('discover sidebar field details', function () {
+     expect(findTestSubject(comp, 'fieldVisualize-bytes').length).toBe(1);
+   });
+ 
++  it('should visualize a text field through its keyword multi-field', async function () {
++    const textField = new IndexPatternField(
++      {
++        name: 'extension',
++        type: 'string',
++        esTypes: ['text'],
++        count: 0,
++        scripted: false,
++        searchable: true,
++        aggregatable: false,
++        readFromDocValues: false,
++      },
++      'extension'
++    );
++    const comp = mountComponent(textField);
++
++    await flushPromises();
++    await waitFor(() => {
++      comp.update();
++      expect(findTestSubject(comp, 'fieldVisualize-extension').length).toBe(1);
++    });
++
++    expect(mockGetTriggerCompatibleActions).toHaveBeenCalledWith(
++      expect.anything(),
++      expect.objectContaining({ fieldName: 'extension.keyword' })
++    );
++    expect(mockGetHref).toHaveBeenCalledWith(
++      expect.objectContaining({ fieldName: 'extension.keyword' })
++    );
++  });
++
++  it('should disable the visualize link for a text field without a multi-field', async function () {
++    const textField = new IndexPatternField(
++      {
++        name: 'message',
++        type: 'string',
++        esTypes: ['text'],
++        count: 0,
++        scripted: false,
++        searchable: true,
++        aggregatable: false,
++        readFromDocValues: false,
++      },
++      'message'
++    );
++    const comp = mountComponent(textField);
++
++    await flushPromises();
++    comp.update();
++
++    expect(findTestSubject(comp, 'fieldVisualize-message').length).toBe(0);
++  });
++
+   it('should disable the visualize link for an _id field', async function () {
+     expect.assertions(1);
+     const conflictField = new IndexPatternField(
+diff --git a/src/plugins/discover/public/application/components/sidebar/discover_field_details.tsx b/src/plugins/discover/public/application/components/sidebar/discover_field_details.tsx
+index ce22761e75fa..b6360f4b1cdd 100644
+--- a/src/plugins/discover/public/application/components/sidebar/discover_field_details.tsx
++++ b/src/plugins/discover/public/application/components/sidebar/discover_field_details.tsx
+@@ -28,7 +28,7 @@
+  * under the License.
+  */
+ 
+-import React, { useState, useEffect } from 'react';
++import React, { useState, useEffect, useMemo } from 'react';
+ import { EuiLink, EuiIconTip, EuiText, EuiPopoverFooter, EuiButton, EuiSpacer } from '@elastic/eui';
+ import { FormattedMessage } from '@osd/i18n/react';
+ import { DiscoverFieldBucket } from './discover_field_bucket';
+@@ -37,6 +37,7 @@ import {
+   triggerVisualizeActions,
+   isFieldVisualizable,
+   getVisualizeHref,
++  getVisualizeField,
+ } from './lib/visualize_trigger_utils';
+ import { Bucket, FieldDetails } from './types';
+ import { IndexPatternField, IndexPattern } from '../../../../../data/public';
+@@ -59,26 +60,34 @@ export function DiscoverFieldDetails({
+   const warnings = getWarnings(field);
+   const [showVisualizeLink, setShowVisualizeLink] = useState<boolean>(false);
+   const [visualizeLink, setVisualizeLink] = useState<string>('');
++  const visualizeField = useMemo(
++    () => getVisualizeField(field, indexPattern),
++    [field, indexPattern]
++  );
+ 
+   useEffect(() => {
+     const checkIfVisualizable = async () => {
+-      const visualizable = await isFieldVisualizable(field, indexPattern.id, columns).catch(
+-        () => false
+-      );
++      const visualizable = await isFieldVisualizable(
++        visualizeField,
++        indexPattern.id,
++        columns
++      ).catch(() => false);
+ 
+       setShowVisualizeLink(visualizable);
+       if (visualizable) {
+-        const href = await getVisualizeHref(field, indexPattern.id, columns).catch(() => '');
++        const href = await getVisualizeHref(visualizeField, indexPattern.id, columns).catch(
++          () => ''
++        );
+         setVisualizeLink(href || '');
+       }
+     };
+     checkIfVisualizable();
+-  }, [field, indexPattern.id, columns]);
++  }, [visualizeField, indexPattern.id, columns]);
+ 
+   const handleVisualizeLinkClick = (event: React.MouseEvent<HTMLAnchorElement, MouseEvent>) => {
+     // regular link click. let the uiActions code handle the navigation and show popup if needed
+     event.preventDefault();
+-    triggerVisualizeActions(field, indexPattern.id, columns);
++    triggerVisualizeActions(visualizeField, indexPattern.id, columns);
+   };
+ 
+   return (
+diff --git a/src/plugins/discover/public/application/components/sidebar/lib/visualize_trigger_utils.ts b/src/plugins/discover/public/application/components/sidebar/lib/visualize_trigger_utils.ts
+index 36a6bcf2e329..6a4a31b3965a 100644
+--- a/src/plugins/discover/public/application/components/sidebar/lib/visualize_trigger_utils.ts
++++ b/src/plugins/discover/public/application/components/sidebar/lib/visualize_trigger_utils.ts
+@@ -35,7 +35,20 @@ import {
+   visualizeGeoFieldTrigger,
+ } from '../../../../../../ui_actions/public';
+ import { getUiActions } from '../../../../opensearch_dashboards_services';
+-import { IndexPatternField, OSD_FIELD_TYPES } from '../../../../../../data/public';
++import { IndexPattern, IndexPatternField, OSD_FIELD_TYPES } from '../../../../../../data/public';
++
++/**
++ * Returns the field to visualize `field` with: the field itself, or, when it is not visualizable,
++ * its visualizable multi-field (e.g. `message.keyword` for a `text` field `message`).
++ */
++export function getVisualizeField(field: IndexPatternField, indexPattern: IndexPattern) {
++  if (field.visualizable) return field;
++  return (
++    indexPattern.fields
++      .getAll()
++      .find((f) => f.subType?.multi?.parent === field.name && f.visualizable) ?? field
++  );
++}
+ 
+ function getTriggerConstant(type: string) {
+   return type === OSD_FIELD_TYPES.GEO_POINT || type === OSD_FIELD_TYPES.GEO_SHAPE
+
+From 3a3c7b72b10770d0cda5780ba922d1b58e0b6f2a Mon Sep 17 00:00:00 2001
+From: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:54:42 +0100
+Subject: [PATCH 2/2] Add changelog fragment for #13368
+
+Signed-off-by: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+---
+ changelogs/fragments/13368.yml | 2 ++
+ 1 file changed, 2 insertions(+)
+ create mode 100644 changelogs/fragments/13368.yml
+
+diff --git a/changelogs/fragments/13368.yml b/changelogs/fragments/13368.yml
+new file mode 100644
+index 000000000000..28f3da58d766
+--- /dev/null
++++ b/changelogs/fragments/13368.yml
+@@ -0,0 +1,2 @@
++feat:
++- Visualize a text field in Discover through its keyword multi-field ([#13368](https://github.com/opensearch-project/OpenSearch-Dashboards/pull/13368))
