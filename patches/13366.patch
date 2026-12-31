@@ -1,0 +1,419 @@
+From d162f4b0af1f6a4ebdb4b339fdf017ce508b4971 Mon Sep 17 00:00:00 2001
+From: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 16:48:27 +0100
+Subject: [PATCH 1/3] fix(data): keep one pair of quotes when completing a DQL
+ phrase value
+
+Picking a value suggestion inside a quoted DQL value replaced only the
+typed text and inserted the value with its own quotes, so the quotes
+were doubled: `status : "act"` became `status : ""active" "`.
+
+Inside a phrase, keep its opening quote and replace the rest of the
+token, closing quote included. Strip only double quotes from phrase
+text, since DQL has no single-quoted strings, so a trailing apostrophe
+stays in the suggestion query.
+
+The global jest mock makes monaco.Range an empty jest.fn(), so the
+range assertions compared empty objects; give Range a real
+implementation in the DQL completion tests.
+
+Resolves #13363
+
+Signed-off-by: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+---
+ .../public/antlr/dql/code_completion.test.ts  | 73 +++++++++++++++----
+ .../data/public/antlr/dql/code_completion.ts  | 51 ++++++++-----
+ 2 files changed, 91 insertions(+), 33 deletions(-)
+
+diff --git a/src/plugins/data/public/antlr/dql/code_completion.test.ts b/src/plugins/data/public/antlr/dql/code_completion.test.ts
+index 5cc254f0dee6..913a7d71ff16 100644
+--- a/src/plugins/data/public/antlr/dql/code_completion.test.ts
++++ b/src/plugins/data/public/antlr/dql/code_completion.test.ts
+@@ -95,11 +95,28 @@ const openCarrierValueSuggestion = [
+   { text: 'OpenSearch-Air', type: valueType, detail: 'Value', insertText: '"OpenSearch-Air" ' },
+ ];
+ 
++// the global @osd/monaco mock makes Range an empty jest.fn(), which would make every range equal
++(monaco.Range as unknown as jest.Mock).mockImplementation(function (
++  this: Record<string, number>,
++  startLineNumber: number,
++  startColumn: number,
++  endLineNumber: number,
++  endColumn: number
++) {
++  Object.assign(this, { startLineNumber, startColumn, endLineNumber, endColumn });
++});
++
+ const addPositionToValue = (vals: any, start: number, end: number) =>
+   vals.map((val: any) => {
+     return { ...val, replacePosition: new monaco.Range(1, start, 1, end) };
+   });
+ 
++// inside a phrase the opening quote stays and the suggestion brings the closing one
++const addPhrasePositionToValue = (vals: any, start: number, end: number) =>
++  addPositionToValue(vals, start, end).map((val: any) => {
++    return { ...val, insertText: val.insertText.slice(1) };
++  });
++
+ /**
+  * Actual Tests
+  */
+@@ -146,7 +163,8 @@ const testAroundClosing = (
+   surroundingChars: Array<string | undefined>,
+   testName: string,
+   expectedValue: any,
+-  includeBase?: boolean
++  includeBase?: boolean,
++  expectedClosedValue: any = expectedValue
+ ) => {
+   if (includeBase) {
+     it(testName, async () => {
+@@ -164,7 +182,9 @@ const testAroundClosing = (
+ 
+   it(testName + ' - closed', async () => {
+     currQuery = currQuery + surroundingChars[1];
+-    expect(await getSuggestionsAtPos(currQuery, currQuery.length)).toStrictEqual(expectedValue);
++    expect(await getSuggestionsAtPos(currQuery, currQuery.length)).toStrictEqual(
++      expectedClosedValue
++    );
+   });
+ 
+   // TODO: besides NOT issue, need to consolidate behavior where there is no val vs w/ val
+@@ -278,13 +298,35 @@ describe('Test basic value suggestions', () => {
+     'Carrier: ',
+     ['"', '"'],
+     'should suggest within phrase',
+-    addPositionToValue(allCarrierValueSuggestions, 11, 11)
++    addPhrasePositionToValue(allCarrierValueSuggestions, 11, 11),
++    false,
++    addPhrasePositionToValue(allCarrierValueSuggestions, 11, 12)
+   );
+ 
+   it('suggest rest of partial value within quotes', async () => {
+     const query = 'Carrier: "OpenSearch"';
+     expect(await getSuggestionsAtPos(query, query.length)).toStrictEqual(
+-      addPositionToValue(openCarrierValueSuggestion, 11, 21)
++      addPhrasePositionToValue(openCarrierValueSuggestion, 11, 22)
++    );
++  });
++
++  it('replace partial value of unclosed phrase', async () => {
++    expect(await getSuggestionsAtEnd('Carrier: "Log')).toStrictEqual(
++      addPhrasePositionToValue(logCarrierValueSuggestion, 11, 14)
++    );
++  });
++
++  it('keep an apostrophe at the end of an unclosed phrase', async () => {
++    await getSuggestionsAtEnd(`Carrier: "Logstash'`);
++    expect(mockValueSuggestions).toHaveBeenLastCalledWith(
++      expect.objectContaining({ query: `Logstash'` })
++    );
++  });
++
++  it('replace whole phrase when cursor is inside it', async () => {
++    const query = 'Carrier: "OpenSearch" or Carrier: BeatsWest';
++    expect(await getSuggestionsAtPos(query, 15)).toStrictEqual(
++      addPhrasePositionToValue(openCarrierValueSuggestion, 11, 22)
+     );
+   });
+ 
+@@ -302,7 +344,9 @@ describe('Test value suggestion with multiple terms', () => {
+     'Carrier: BeatsWest or Carrier: ',
+     ['"', '"'],
+     'should suggest after one field value expression',
+-    addPositionToValue(allCarrierValueSuggestions, 33, 33)
++    addPhrasePositionToValue(allCarrierValueSuggestions, 33, 33),
++    false,
++    addPhrasePositionToValue(allCarrierValueSuggestions, 33, 34)
+   );
+ 
+   it('should suggest after field value expression and partial value', async () => {
+@@ -315,8 +359,9 @@ describe('Test value suggestion with multiple terms', () => {
+     'Carrier: BeatsWest or Carrier: "Open',
+     [undefined, '"'],
+     'should suggest after field value expression in partial value quotes',
+-    addPositionToValue(openCarrierValueSuggestion, 33, 37),
+-    true
++    addPhrasePositionToValue(openCarrierValueSuggestion, 33, 37),
++    true,
++    addPhrasePositionToValue(openCarrierValueSuggestion, 33, 38)
+   );
+ });
+ 
+@@ -332,14 +377,16 @@ describe('Test group value suggestions', () => {
+     'Carrier: (',
+     ['"', '"'],
+     'should suggest within grouping and phrase',
+-    addPositionToValue(allCarrierValueSuggestions, 12, 12)
++    addPhrasePositionToValue(allCarrierValueSuggestions, 12, 12),
++    false,
++    addPhrasePositionToValue(allCarrierValueSuggestions, 12, 13)
+   );
+ 
+   testAroundClosing(
+     'Carrier: ("',
+     [undefined, '")'],
+     'should suggest within closed grouping and phrase',
+-    addPositionToValue(allCarrierValueSuggestions, 13, 13)
++    addPhrasePositionToValue(allCarrierValueSuggestions, 12, 13)
+   );
+ 
+   testAroundClosing(
+@@ -353,14 +400,14 @@ describe('Test group value suggestions', () => {
+   it('should suggest in phrase after grouping with term - opened', async () => {
+     const currQuery = 'Carrier: (BeatsWest or "';
+     expect(await getSuggestionsAtEnd(currQuery)).toStrictEqual(
+-      addPositionToValue(allCarrierValueSuggestions, 25, 25)
++      addPhrasePositionToValue(allCarrierValueSuggestions, 25, 25)
+     );
+   });
+ 
+   it('should suggest in phrase after grouping with term - closed', async () => {
+     const currQuery = 'Carrier: (BeatsWest or "")';
+     expect(await getSuggestionsAtPos(currQuery, 25)).toStrictEqual(
+-      addPositionToValue(allCarrierValueSuggestions, 25, 25)
++      addPhrasePositionToValue(allCarrierValueSuggestions, 25, 26)
+     );
+   });
+ 
+@@ -375,14 +422,14 @@ describe('Test group value suggestions', () => {
+   it('should suggest in phrase after grouping with phrase - opened', async () => {
+     const currQuery = 'Carrier: ("BeatsWest" or "';
+     expect(await getSuggestionsAtEnd(currQuery)).toStrictEqual(
+-      addPositionToValue(allCarrierValueSuggestions, 27, 27)
++      addPhrasePositionToValue(allCarrierValueSuggestions, 27, 27)
+     );
+   });
+ 
+   it('should suggest in phrase after grouping with phrase - closed', async () => {
+     const currQuery = 'Carrier: ("BeatsWest" or "")';
+     expect(await getSuggestionsAtPos(currQuery, 27)).toStrictEqual(
+-      addPositionToValue(allCarrierValueSuggestions, 27, 27)
++      addPhrasePositionToValue(allCarrierValueSuggestions, 27, 28)
+     );
+   });
+ });
+diff --git a/src/plugins/data/public/antlr/dql/code_completion.ts b/src/plugins/data/public/antlr/dql/code_completion.ts
+index 438194efd3a6..93c88ffe942e 100644
+--- a/src/plugins/data/public/antlr/dql/code_completion.ts
++++ b/src/plugins/data/public/antlr/dql/code_completion.ts
+@@ -3,7 +3,7 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ 
+-import { CharStream, CommonTokenStream, TokenStream } from 'antlr4ng';
++import { CharStream, CommonTokenStream, Token, TokenStream } from 'antlr4ng';
+ import { CodeCompletionCore } from 'antlr4-c3';
+ import { monaco } from '@osd/monaco';
+ import {
+@@ -142,6 +142,7 @@ export const getSuggestions = async ({
+     interface FoundLastValue {
+       field: string | undefined;
+       value: string | undefined;
++      phrase?: Token;
+     }
+ 
+     // visitor for parsing the current query
+@@ -173,11 +174,12 @@ export const getSuggestions = async ({
+ 
+         // keep as empty string to intentionally return so if no value is found in value()
+         let foundValue = '';
+-        const getTextWithoutQuotes = (text: string | undefined) =>
+-          text?.replace(/^["']|["']$/g, '');
++        let foundPhrase: Token | undefined;
++        const getTextWithoutQuotes = (text: string | undefined) => text?.replace(/^"|"$/g, '');
+ 
+         if (ctx.value()?.PHRASE()) {
+-          const phraseText = getTextWithoutQuotes(ctx.value()?.PHRASE()?.getText());
++          foundPhrase = ctx.value()?.PHRASE()?.symbol;
++          const phraseText = getTextWithoutQuotes(foundPhrase?.text);
+           if (phraseText) foundValue = phraseText;
+         } else if (ctx.value()?.tokenSearch()) {
+           const valueText = ctx.value()?.getText();
+@@ -188,23 +190,26 @@ export const getSuggestions = async ({
+           // only pull value off of groupRes, field should be undefined
+           const lastGroupContent = getTextWithoutQuotes(groupRes.value);
+           if (lastGroupContent) foundValue = lastGroupContent;
++          foundPhrase = groupRes.phrase;
+         }
+-        return { field: ctx.field().getText(), value: foundValue };
++        return { field: ctx.field().getText(), value: foundValue, phrase: foundPhrase };
+       };
+ 
+-      public visitGroupExpression = (ctx: GroupExpressionContext) => {
++      public visitGroupExpression = (ctx: GroupExpressionContext): FoundLastValue => {
+         let foundValue = '';
++        let foundPhrase: Token | undefined;
+ 
+         // within the multiple group contents, call visitor on each one
+         ctx.groupContent().forEach((child) => {
+           const ret = this.visitGroupContent(child);
+           if (ret.value) foundValue = ret.value;
++          if (ret.phrase) foundPhrase = ret.phrase;
+         });
+ 
+-        return { field: undefined, value: foundValue };
++        return { field: undefined, value: foundValue, phrase: foundPhrase };
+       };
+ 
+-      public visitGroupContent = (ctx: GroupContentContext) => {
++      public visitGroupContent = (ctx: GroupContentContext): FoundLastValue => {
+         const startPos = ctx.start?.start ?? -1;
+         const endPos = ctx.stop?.stop ?? -1;
+ 
+@@ -215,17 +220,20 @@ export const getSuggestions = async ({
+           return { field: undefined, value: undefined };
+ 
+         // trigger group expression to find content within
+-        const foundValue = !!ctx.groupExpression()
+-          ? this.visitGroupExpression(ctx.groupExpression()!).value
+-          : ctx.getText();
++        const groupExpression = ctx.groupExpression();
++        if (groupExpression) return this.visitGroupExpression(groupExpression);
+ 
+-        return { field: undefined, value: foundValue };
++        return { field: undefined, value: ctx.getText(), phrase: ctx.value()?.PHRASE()?.symbol };
+       };
+     }
+ 
+     const visitor = new QueryVisitor();
+     // find suggested values for the last found field (only for kvexpression rule)
+-    const { field: lastField = '', value: lastValue = '' } = visitor.visit(tree) ?? {};
++    const {
++      field: lastField = '',
++      value: lastValue = '',
++      phrase: lastPhrase,
++    } = visitor.visit(tree) ?? {};
+     if (!!lastField && candidates.tokens.has(DQLParser.PHRASE)) {
+       const values = await findValueSuggestions(
+         indexPattern,
+@@ -236,19 +244,22 @@ export const getSuggestions = async ({
+         signal
+       );
+       if (!!values) {
++        // inside a phrase, keep its opening quote and replace the rest of the token,
++        // closing quote included
++        const replaceStart = lastPhrase
++          ? lastPhrase.column + 2
++          : cursorColumn - lastValue.length + 1;
++        const replaceEnd = lastPhrase
++          ? lastPhrase.column + (lastPhrase.text?.length ?? 0) + 1
++          : cursorColumn + 1;
+         completions.push(
+           ...values?.map((val: any) => {
+             return {
+               text: val,
+               type: monaco.languages.CompletionItemKind.Value,
+               detail: SuggestionItemDetailsTags.Value,
+-              replacePosition: new monaco.Range(
+-                cursorLine,
+-                cursorColumn - lastValue.length + 1,
+-                cursorLine,
+-                cursorColumn + 1
+-              ),
+-              insertText: `"${val}" `,
++              replacePosition: new monaco.Range(cursorLine, replaceStart, cursorLine, replaceEnd),
++              insertText: lastPhrase ? `${val}" ` : `"${val}" `,
+             };
+           })
+         );
+
+From 0425484f122d99675b6f4809aa3bbf8dcc9323ad Mon Sep 17 00:00:00 2001
+From: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 17:03:18 +0100
+Subject: [PATCH 2/3] Add changelog fragment for #13366
+
+Signed-off-by: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+---
+ changelogs/fragments/13366.yml | 2 ++
+ 1 file changed, 2 insertions(+)
+ create mode 100644 changelogs/fragments/13366.yml
+
+diff --git a/changelogs/fragments/13366.yml b/changelogs/fragments/13366.yml
+new file mode 100644
+index 000000000000..e180ef72c892
+--- /dev/null
++++ b/changelogs/fragments/13366.yml
+@@ -0,0 +1,2 @@
++fix:
++- Keep one pair of quotes when completing a DQL phrase value ([#13366](https://github.com/opensearch-project/OpenSearch-Dashboards/pull/13366))
+
+From 42ab01399772aa635580115cdd7e3f2292292847 Mon Sep 17 00:00:00 2001
+From: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 14:14:51 +0100
+Subject: [PATCH 3/3] fix(data): escape quotes and backslashes in a completed
+ DQL phrase value
+
+A value suggestion with a double quote or a backslash was inserted as
+is, so the phrase ended early and the query failed to parse. Escape both
+with a backslash, as the DQL phrase syntax expects.
+
+Signed-off-by: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+---
+ .../public/antlr/dql/code_completion.test.ts  | 23 +++++++++++++++++++
+ .../data/public/antlr/dql/code_completion.ts  |  6 ++++-
+ 2 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/src/plugins/data/public/antlr/dql/code_completion.test.ts b/src/plugins/data/public/antlr/dql/code_completion.test.ts
+index 913a7d71ff16..8d67c187bbbc 100644
+--- a/src/plugins/data/public/antlr/dql/code_completion.test.ts
++++ b/src/plugins/data/public/antlr/dql/code_completion.test.ts
+@@ -330,6 +330,29 @@ describe('Test basic value suggestions', () => {
+     );
+   });
+ 
++  describe('escape a value with quotes or backslashes', () => {
++    const escapedValueSuggestions = [
++      { text: 'say "hi"', type: valueType, detail: 'Value', insertText: '"say \\"hi\\"" ' },
++      { text: 'C:\\temp', type: valueType, detail: 'Value', insertText: '"C:\\\\temp" ' },
++    ];
++
++    beforeEach(() => {
++      mockValueSuggestions.mockReturnValueOnce(['say "hi"', 'C:\\temp']);
++    });
++
++    it('outside a phrase', async () => {
++      expect(await getSuggestionsAtEnd('Carrier: ')).toStrictEqual(
++        addPositionToValue(escapedValueSuggestions, 10, 10)
++      );
++    });
++
++    it('inside a phrase', async () => {
++      expect(await getSuggestionsAtEnd('Carrier: "')).toStrictEqual(
++        addPhrasePositionToValue(escapedValueSuggestions, 11, 11)
++      );
++    });
++  });
++
+   //   it('should suggest within multiple token search context'); <-- maybe it means suggest either bool OR next partial value
+ });
+ 
+diff --git a/src/plugins/data/public/antlr/dql/code_completion.ts b/src/plugins/data/public/antlr/dql/code_completion.ts
+index 93c88ffe942e..2c5ad5dbe7be 100644
+--- a/src/plugins/data/public/antlr/dql/code_completion.ts
++++ b/src/plugins/data/public/antlr/dql/code_completion.ts
+@@ -43,6 +43,9 @@ const findCursorIndex = (
+   return undefined;
+ };
+ 
++// a quote or a backslash inside a DQL phrase is escaped with a backslash
++const escapePhraseValue = (value: unknown) => String(value).replace(/[\\"]/g, '\\$&');
++
+ const findValueSuggestions = async (
+   index: IndexPattern,
+   field: string,
+@@ -254,12 +257,13 @@ export const getSuggestions = async ({
+           : cursorColumn + 1;
+         completions.push(
+           ...values?.map((val: any) => {
++            const phraseValue = escapePhraseValue(val);
+             return {
+               text: val,
+               type: monaco.languages.CompletionItemKind.Value,
+               detail: SuggestionItemDetailsTags.Value,
+               replacePosition: new monaco.Range(cursorLine, replaceStart, cursorLine, replaceEnd),
+-              insertText: lastPhrase ? `${val}" ` : `"${val}" `,
++              insertText: lastPhrase ? `${phraseValue}" ` : `"${phraseValue}" `,
+             };
+           })
+         );

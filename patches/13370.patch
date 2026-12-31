@@ -1,0 +1,493 @@
+From b173ff7e78d92cc2fb7c20224692a7df87fb10f7 Mon Sep 17 00:00:00 2001
+From: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:21:30 +0100
+Subject: [PATCH 1/2] feat(vis-builder): open Visualize from Discover in
+ VisBuilder
+
+Visualize in the Discover field details opened the legacy editor with a
+single vertical bar chart, which has no type switcher, field list or
+index pattern picker.
+
+When VisBuilder is enabled and available to the user, it replaces the
+legacy action on VISUALIZE_FIELD_TRIGGER with its own. The new action
+opens VisBuilder with the same starting chart: count by terms of the
+field, or a date histogram for the time field, with the query, filters
+and time range of Discover carried in _q and _g. Discover offers
+Visualize only when exactly one action is compatible, so the legacy
+action is detached rather than kept beside it.
+
+The new advanced setting visbuilder:visualizeFromDiscover, on by
+default, turns this off and keeps the legacy editor.
+
+Resolves #13369
+
+Signed-off-by: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+---
+ src/plugins/vis_builder/common/constants.ts   |   1 +
+ .../actions/visualize_field_action.test.ts    | 150 ++++++++++++++++++
+ .../public/actions/visualize_field_action.ts  | 122 ++++++++++++++
+ src/plugins/vis_builder/public/plugin.test.ts |  50 ++++++
+ src/plugins/vis_builder/public/plugin.ts      |  24 ++-
+ src/plugins/vis_builder/server/plugin.ts      |  17 +-
+ 6 files changed, 362 insertions(+), 2 deletions(-)
+ create mode 100644 src/plugins/vis_builder/public/actions/visualize_field_action.test.ts
+ create mode 100644 src/plugins/vis_builder/public/actions/visualize_field_action.ts
+
+diff --git a/src/plugins/vis_builder/common/constants.ts b/src/plugins/vis_builder/common/constants.ts
+index 0a3d2b6cf41b..dca040902fcf 100644
+--- a/src/plugins/vis_builder/common/constants.ts
++++ b/src/plugins/vis_builder/common/constants.ts
+@@ -4,3 +4,4 @@
+  */
+ 
+ export const VISBUILDER_ENABLE_VEGA_SETTING = 'visbuilder:enableVega';
++export const VISBUILDER_VISUALIZE_FROM_DISCOVER_SETTING = 'visbuilder:visualizeFromDiscover';
+diff --git a/src/plugins/vis_builder/public/actions/visualize_field_action.test.ts b/src/plugins/vis_builder/public/actions/visualize_field_action.test.ts
+new file mode 100644
+index 000000000000..ba79e5df2956
+--- /dev/null
++++ b/src/plugins/vis_builder/public/actions/visualize_field_action.test.ts
+@@ -0,0 +1,150 @@
++/*
++ * Copyright OpenSearch Contributors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++import { coreMock } from '../../../../core/public/mocks';
++import { dataPluginMock } from '../../../data/public/mocks';
++import { DataPublicPluginStart, Filter } from '../../../data/public';
++import { FilterStateStore } from '../../../data/common';
++import { getStateFromOsdUrl } from '../../../opensearch_dashboards_utils/public';
++import { visualizeFieldTrigger } from '../../../ui_actions/public';
++import { TypeServiceStart } from '../services/type_service';
++import {
++  ACTION_VISUALIZE_FIELD_IN_VIS_BUILDER,
++  createVisualizeFieldAction,
++  getVisBuilderPath,
++  VisualizeFieldActionDeps,
++} from './visualize_field_action';
++
++const createFilter = (key: string, store: FilterStateStore): Filter => ({
++  meta: { key, alias: null, disabled: false, negate: false },
++  $state: { store },
++  query: { match_phrase: { [key]: 'value' } },
++});
++
++describe('VisBuilder visualize field action', () => {
++  const appFilter = createFilter('status', FilterStateStore.APP_STATE);
++  const pinnedFilter = createFilter('host', FilterStateStore.GLOBAL_STATE);
++  const time = { from: 'now-15m', to: 'now' };
++  const refreshInterval = { pause: true, value: 0 };
++  const query = { query: 'status:active', language: 'kuery' };
++  const style = { addTooltip: true, addLegend: true, legendPosition: 'right', type: 'histogram' };
++
++  let deps: VisualizeFieldActionDeps;
++  let core: ReturnType<typeof coreMock.createStart>;
++
++  const getState = (path: string, key: string) =>
++    getStateFromOsdUrl<any>(key, `http://localhost/app/vis-builder${path}`);
++
++  beforeEach(() => {
++    core = coreMock.createStart();
++    core.uiSettings.get.mockImplementation((key: string, defaultOverride?: unknown) =>
++      key === 'state:storeInSessionStorage' ? false : defaultOverride
++    );
++
++    const data = dataPluginMock.createStartContract();
++    (data.indexPatterns as any).get = jest.fn().mockResolvedValue({
++      id: 'logs',
++      timeFieldName: '@timestamp',
++      fields: {
++        getByName: (name: string) => ({
++          name,
++          type: name === '@timestamp' ? 'date' : 'string',
++        }),
++      },
++    });
++    (data.query.filterManager.getFilters as jest.Mock).mockReturnValue([appFilter, pinnedFilter]);
++    (data.query.queryString.getQuery as jest.Mock).mockReturnValue(query);
++    (data.query.timefilter.timefilter.getTime as jest.Mock).mockReturnValue(time);
++    (data.query.timefilter.timefilter.getRefreshInterval as jest.Mock).mockReturnValue(
++      refreshInterval
++    );
++
++    deps = {
++      application: core.application,
++      uiSettings: core.uiSettings,
++      data: data as DataPublicPluginStart,
++      types: {
++        get: jest.fn(() => ({ ui: { containerConfig: { style: { defaults: style } } } })),
++      } as unknown as TypeServiceStart,
++    };
++  });
++
++  it('opens a bar chart with count by terms of the field', async () => {
++    const path = await getVisBuilderPath(
++      { indexPatternId: 'logs', fieldName: 'status.keyword' },
++      deps
++    );
++
++    expect(path.startsWith('#/?')).toBe(true);
++    expect(getState(path, '_a')).toEqual({
++      metadata: { editor: { errors: {}, state: 'loading' } },
++      style,
++      ui: {},
++      visualization: {
++        indexPattern: 'logs',
++        searchField: '',
++        activeVisualization: {
++          name: 'histogram',
++          aggConfigParams: [
++            { id: '1', enabled: true, type: 'count', schema: 'metric', params: {} },
++            {
++              id: '2',
++              enabled: true,
++              type: 'terms',
++              schema: 'segment',
++              params: { field: 'status.keyword', size: 20, orderBy: '1' },
++            },
++          ],
++        },
++      },
++    });
++  });
++
++  it('uses a date histogram for the time field of the index pattern', async () => {
++    const path = await getVisBuilderPath({ indexPatternId: 'logs', fieldName: '@timestamp' }, deps);
++
++    expect(getState(path, '_a').visualization.activeVisualization.aggConfigParams[1]).toEqual({
++      id: '2',
++      enabled: true,
++      type: 'date_histogram',
++      schema: 'segment',
++      params: { field: '@timestamp', interval: 'auto' },
++    });
++  });
++
++  it('takes the terms size from the Discover setting', async () => {
++    core.uiSettings.get.mockImplementation((key: string, defaultOverride?: unknown) => {
++      if (key === 'discover:aggs:terms:size') return '7';
++      return key === 'state:storeInSessionStorage' ? false : defaultOverride;
++    });
++
++    const path = await getVisBuilderPath({ indexPatternId: 'logs', fieldName: 'status' }, deps);
++
++    expect(
++      getState(path, '_a').visualization.activeVisualization.aggConfigParams[1].params.size
++    ).toBe(7);
++  });
++
++  it('carries the query, the app filters, the pinned filters and the time range', async () => {
++    const path = await getVisBuilderPath({ indexPatternId: 'logs', fieldName: 'status' }, deps);
++
++    expect(getState(path, '_q')).toEqual({ query, filters: [appFilter] });
++    expect(getState(path, '_g')).toEqual({ time, refreshInterval, filters: [pinnedFilter] });
++  });
++
++  it('links to and navigates to VisBuilder', async () => {
++    const action = createVisualizeFieldAction(deps);
++    const context = { indexPatternId: 'logs', fieldName: 'status' };
++    const path = await getVisBuilderPath(context, deps);
++
++    expect(action.id).toBe(ACTION_VISUALIZE_FIELD_IN_VIS_BUILDER);
++
++    await action.getHref?.({ ...context, trigger: visualizeFieldTrigger });
++    expect(core.application.getUrlForApp).toHaveBeenCalledWith('vis-builder', { path });
++
++    await action.execute({ ...context, trigger: visualizeFieldTrigger });
++    expect(core.application.navigateToApp).toHaveBeenCalledWith('vis-builder', { path });
++  });
++});
+diff --git a/src/plugins/vis_builder/public/actions/visualize_field_action.ts b/src/plugins/vis_builder/public/actions/visualize_field_action.ts
+new file mode 100644
+index 000000000000..b915b81dab26
+--- /dev/null
++++ b/src/plugins/vis_builder/public/actions/visualize_field_action.ts
+@@ -0,0 +1,122 @@
++/*
++ * Copyright OpenSearch Contributors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++import { i18n } from '@osd/i18n';
++import { ApplicationStart, IUiSettingsClient } from '../../../../core/public';
++import { DataPublicPluginStart, opensearchFilters } from '../../../data/public';
++import { setStateToOsdUrl } from '../../../opensearch_dashboards_utils/public';
++import {
++  ACTION_VISUALIZE_FIELD,
++  createAction,
++  VisualizeFieldContext,
++} from '../../../ui_actions/public';
++import { PLUGIN_ID } from '../../common';
++import type { RootState } from '../application/utils/state_management';
++import type { TypeServiceStart } from '../services/type_service';
++
++export const ACTION_VISUALIZE_FIELD_IN_VIS_BUILDER = 'ACTION_VISUALIZE_FIELD_IN_VIS_BUILDER';
++
++// registered by Discover and Explore, the apps that offer Visualize
++const AGGS_TERMS_SIZE_SETTING = 'discover:aggs:terms:size';
++const DEFAULT_AGGS_TERMS_SIZE = 20;
++const VISUALIZATION_TYPE = 'histogram';
++
++export interface VisualizeFieldActionDeps {
++  application: ApplicationStart;
++  uiSettings: IUiSettingsClient;
++  data: DataPublicPluginStart;
++  types: TypeServiceStart;
++}
++
++export const getVisBuilderPath = async (
++  { indexPatternId, fieldName }: VisualizeFieldContext,
++  { uiSettings, data, types }: VisualizeFieldActionDeps
++) => {
++  const indexPattern = await data.indexPatterns.get(indexPatternId);
++  const field = indexPattern.fields.getByName(fieldName);
++
++  const segment =
++    field?.type === 'date' && indexPattern.timeFieldName === fieldName
++      ? {
++          id: '2',
++          enabled: true,
++          type: 'date_histogram',
++          schema: 'segment',
++          params: { field: fieldName, interval: 'auto' },
++        }
++      : {
++          id: '2',
++          enabled: true,
++          type: 'terms',
++          schema: 'segment',
++          params: {
++            field: fieldName,
++            size: Number(uiSettings.get(AGGS_TERMS_SIZE_SETTING, DEFAULT_AGGS_TERMS_SIZE)),
++            orderBy: '1',
++          },
++        };
++
++  const appState: RootState = {
++    metadata: { editor: { errors: {}, state: 'loading' } },
++    style: types.get(VISUALIZATION_TYPE)?.ui.containerConfig.style.defaults ?? {},
++    ui: {},
++    visualization: {
++      indexPattern: indexPatternId,
++      searchField: '',
++      activeVisualization: {
++        name: VISUALIZATION_TYPE,
++        aggConfigParams: [
++          { id: '1', enabled: true, type: 'count', schema: 'metric', params: {} },
++          segment,
++        ],
++      },
++    },
++  };
++
++  const { filterManager, queryString, timefilter } = data.query;
++  const filters = filterManager.getFilters();
++  const useHash = uiSettings.get('state:storeInSessionStorage');
++
++  let path = '#/';
++  path = setStateToOsdUrl(
++    '_g',
++    {
++      time: timefilter.timefilter.getTime(),
++      refreshInterval: timefilter.timefilter.getRefreshInterval(),
++      filters: filters.filter(opensearchFilters.isFilterPinned),
++    },
++    { useHash },
++    path
++  );
++  path = setStateToOsdUrl(
++    '_q',
++    {
++      query: queryString.getQuery(),
++      filters: filters.filter((filter) => !opensearchFilters.isFilterPinned(filter)),
++    },
++    { useHash },
++    path
++  );
++  path = setStateToOsdUrl('_a', appState, { useHash }, path);
++
++  return path;
++};
++
++export const createVisualizeFieldAction = (deps: VisualizeFieldActionDeps) =>
++  createAction<typeof ACTION_VISUALIZE_FIELD>({
++    type: ACTION_VISUALIZE_FIELD,
++    id: ACTION_VISUALIZE_FIELD_IN_VIS_BUILDER,
++    getDisplayName: () =>
++      i18n.translate('visBuilder.discover.visualizeFieldLabel', {
++        defaultMessage: 'Visualize field',
++      }),
++    getHref: async (context) =>
++      deps.application.getUrlForApp(PLUGIN_ID, { path: await getVisBuilderPath(context, deps) }),
++    execute: async (context) => {
++      await deps.application.navigateToApp(PLUGIN_ID, {
++        path: await getVisBuilderPath(context, deps),
++      });
++    },
++  });
+diff --git a/src/plugins/vis_builder/public/plugin.test.ts b/src/plugins/vis_builder/public/plugin.test.ts
+index f7974b3d4528..85b9e0ccce3b 100644
+--- a/src/plugins/vis_builder/public/plugin.test.ts
++++ b/src/plugins/vis_builder/public/plugin.test.ts
+@@ -10,8 +10,11 @@ import { embeddablePluginMock } from '../../embeddable/public/mocks';
+ import { navigationPluginMock } from '../../navigation/public/mocks';
+ import { visualizationsPluginMock } from '../../visualizations/public/mocks';
+ import { expressionsPluginMock } from '../../expressions/public/mocks';
++import { uiActionsPluginMock } from '../../ui_actions/public/mocks';
++import { ACTION_VISUALIZE_FIELD, VISUALIZE_FIELD_TRIGGER } from '../../ui_actions/public';
+ import { PLUGIN_ID, PLUGIN_NAME } from '../common';
+ import { VisBuilderPlugin } from './plugin';
++import { ACTION_VISUALIZE_FIELD_IN_VIS_BUILDER } from './actions/visualize_field_action';
+ 
+ describe('VisBuilderPlugin', () => {
+   describe('setup', () => {
+@@ -46,4 +49,51 @@ describe('VisBuilderPlugin', () => {
+       expect(setupDeps.expressions.registerFunction).toHaveBeenCalled(); // Add this expectation
+     });
+   });
++  describe('start', () => {
++    const start = (visualizeFromDiscover: boolean, showVisBuilder = true) => {
++      const plugin = new VisBuilderPlugin(coreMock.createPluginInitializerContext());
++      const coreStart = coreMock.createStart();
++      coreStart.uiSettings.get.mockImplementation(
++        (key: string) => key === 'visbuilder:visualizeFromDiscover' && visualizeFromDiscover
++      );
++      coreStart.application.capabilities = {
++        ...coreStart.application.capabilities,
++        'visualization-visbuilder': { show: showVisBuilder },
++      };
++      const uiActions = uiActionsPluginMock.createStartContract();
++      plugin.start(coreStart, {
++        data: dataPluginMock.createStartContract(),
++        expressions: expressionsPluginMock.createStartContract(),
++        uiActions,
++      } as any);
++      return uiActions;
++    };
++
++    it('replaces the legacy Visualize field action', () => {
++      const uiActions = start(true);
++
++      expect(uiActions.detachAction).toHaveBeenCalledWith(
++        VISUALIZE_FIELD_TRIGGER,
++        ACTION_VISUALIZE_FIELD
++      );
++      expect(uiActions.addTriggerAction).toHaveBeenCalledWith(
++        VISUALIZE_FIELD_TRIGGER,
++        expect.objectContaining({ id: ACTION_VISUALIZE_FIELD_IN_VIS_BUILDER })
++      );
++    });
++
++    it('keeps the legacy action when the setting is off', () => {
++      const uiActions = start(false);
++
++      expect(uiActions.detachAction).not.toHaveBeenCalled();
++      expect(uiActions.addTriggerAction).not.toHaveBeenCalled();
++    });
++
++    it('keeps the legacy action when VisBuilder is not available to the user', () => {
++      const uiActions = start(true, false);
++
++      expect(uiActions.detachAction).not.toHaveBeenCalled();
++      expect(uiActions.addTriggerAction).not.toHaveBeenCalled();
++    });
++  });
+ });
+diff --git a/src/plugins/vis_builder/public/plugin.ts b/src/plugins/vis_builder/public/plugin.ts
+index ff5ff86c64c0..3f016444b486 100644
+--- a/src/plugins/vis_builder/public/plugin.ts
++++ b/src/plugins/vis_builder/public/plugin.ts
+@@ -57,7 +57,12 @@ import {
+ } from '../../opensearch_dashboards_utils/public';
+ import { getGlobalQueryUrlState, opensearchFilters } from '../../data/public';
+ import { createRawDataVisFn } from './visualizations/vega/utils/expression_helper';
+-import { VISBUILDER_ENABLE_VEGA_SETTING } from '../common/constants';
++import {
++  VISBUILDER_ENABLE_VEGA_SETTING,
++  VISBUILDER_VISUALIZE_FROM_DISCOVER_SETTING,
++} from '../common/constants';
++import { ACTION_VISUALIZE_FIELD, VISUALIZE_FIELD_TRIGGER } from '../../ui_actions/public';
++import { createVisualizeFieldAction } from './actions/visualize_field_action';
+ 
+ export class VisBuilderPlugin implements Plugin<
+   VisBuilderSetup,
+@@ -250,6 +255,23 @@ export class VisBuilderPlugin implements Plugin<
+     setUIActions(uiActions);
+     setQueryService(data.query);
+ 
++    if (
++      core.uiSettings.get(VISBUILDER_VISUALIZE_FROM_DISCOVER_SETTING) &&
++      core.application.capabilities['visualization-visbuilder']?.show
++    ) {
++      // Discover offers Visualize only when exactly one action is compatible
++      uiActions.detachAction(VISUALIZE_FIELD_TRIGGER, ACTION_VISUALIZE_FIELD);
++      uiActions.addTriggerAction(
++        VISUALIZE_FIELD_TRIGGER,
++        createVisualizeFieldAction({
++          application: core.application,
++          uiSettings: core.uiSettings,
++          data,
++          types: typeService,
++        })
++      );
++    }
++
+     return {
+       ...typeService,
+       savedVisBuilderLoader,
+diff --git a/src/plugins/vis_builder/server/plugin.ts b/src/plugins/vis_builder/server/plugin.ts
+index a9e48d1bc2b7..4080b83eb459 100644
+--- a/src/plugins/vis_builder/server/plugin.ts
++++ b/src/plugins/vis_builder/server/plugin.ts
+@@ -16,7 +16,10 @@ import {
+ import { VisBuilderPluginSetup, VisBuilderPluginStart } from './types';
+ import { capabilitiesProvider } from './capabilities_provider';
+ import { visBuilderSavedObjectType } from './saved_objects';
+-import { VISBUILDER_ENABLE_VEGA_SETTING } from '../common/constants';
++import {
++  VISBUILDER_ENABLE_VEGA_SETTING,
++  VISBUILDER_VISUALIZE_FROM_DISCOVER_SETTING,
++} from '../common/constants';
+ 
+ export class VisBuilderPlugin implements Plugin<VisBuilderPluginSetup, VisBuilderPluginStart> {
+   private readonly logger: Logger;
+@@ -48,6 +51,18 @@ export class VisBuilderPlugin implements Plugin<VisBuilderPluginSetup, VisBuilde
+         category: ['visbuilder'],
+         schema: schema.boolean(),
+       },
++      [VISBUILDER_VISUALIZE_FROM_DISCOVER_SETTING]: {
++        name: i18n.translate('visBuilder.advancedSettings.visualizeFromDiscoverTitle', {
++          defaultMessage: 'Visualize fields from Discover in VisBuilder',
++        }),
++        value: true,
++        description: i18n.translate('visBuilder.advancedSettings.visualizeFromDiscoverText', {
++          defaultMessage: `Open Visualize in the Discover field details in visbuilder instead of the legacy visualization editor.`,
++        }),
++        requiresPageReload: true,
++        category: ['visbuilder'],
++        schema: schema.boolean(),
++      },
+     });
+ 
+     return {};
+
+From f3d8e26eed48ddc663255a1dc2974fab3551e25f Mon Sep 17 00:00:00 2001
+From: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:29:42 +0100
+Subject: [PATCH 2/2] Add changelog fragment for #13370
+
+Signed-off-by: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+---
+ changelogs/fragments/13370.yml | 2 ++
+ 1 file changed, 2 insertions(+)
+ create mode 100644 changelogs/fragments/13370.yml
+
+diff --git a/changelogs/fragments/13370.yml b/changelogs/fragments/13370.yml
+new file mode 100644
+index 000000000000..4a87b46257cc
+--- /dev/null
++++ b/changelogs/fragments/13370.yml
+@@ -0,0 +1,2 @@
++feat:
++- Open Visualize from Discover in VisBuilder, with a setting to keep the legacy editor ([#13370](https://github.com/opensearch-project/OpenSearch-Dashboards/pull/13370))

@@ -1,0 +1,71 @@
+name: Update OpenSearch Dashboards version
+
+# Opens a PR for a new upstream release and refreshes patches/.
+# Dependabot can't track build.opensearch-dashboards.lock, a plain file.
+
+on:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Resolve latest upstream release
+        id: resolve
+        run: |
+          set -euo pipefail
+          current="$(cat build.opensearch-dashboards.lock)"
+          # Newest x.y.z tag that already has an official image: its plugins are reused.
+          latest=""
+          for tag in $(git ls-remote --tags --refs --sort='-v:refname' \
+                         https://github.com/opensearch-project/OpenSearch-Dashboards.git \
+                       | sed -n 's#.*refs/tags/\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$#\1#p'); do
+            if docker manifest inspect "opensearchproject/opensearch-dashboards:$tag" >/dev/null 2>&1; then
+              latest="$tag"
+              break
+            fi
+          done
+          test -n "$latest"
+          echo "Latest upstream: $latest / current pin: $current"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+
+      - name: Bump pins and refresh patches
+        if: steps.resolve.outputs.latest != steps.resolve.outputs.current
+        env:
+          LATEST: ${{ steps.resolve.outputs.latest }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$LATEST" > build.opensearch-dashboards.lock
+          curl -fsSL "https://raw.githubusercontent.com/opensearch-project/OpenSearch-Dashboards/$LATEST/.node-version" \
+            > build.node.lock
+          bash scripts/patches-update.sh
+
+      - name: Open PR
+        if: steps.resolve.outputs.latest != steps.resolve.outputs.current
+        uses: peter-evans/create-pull-request@v8
+        with:
+          commit-message: "chore: bump OpenSearch Dashboards to ${{ steps.resolve.outputs.latest }}"
+          sign-commits: true
+          branch: bump-opensearch-dashboards-version
+          delete-branch: true
+          title: "chore: bump OpenSearch Dashboards to ${{ steps.resolve.outputs.latest }}"
+          body: |
+            Automated bump of the pinned upstream OpenSearch Dashboards version.
+
+            - `build.opensearch-dashboards.lock`: `${{ steps.resolve.outputs.current }}` -> `${{ steps.resolve.outputs.latest }}`
+            - `build.node.lock` set to the new version's `.node-version`
+            - `patches/` refreshed from their pull requests; patches already in the new version removed
+
+            CI builds the image with the patches; a patch that no longer applies fails the build.
+            On merge, the image rebuilds and republishes.

@@ -1,0 +1,231 @@
+From 11b50ef62fc61d7646a0e9271a51c97f054b8561 Mon Sep 17 00:00:00 2001
+From: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 17:46:45 +0100
+Subject: [PATCH 1/2] fix(data): add a history entry for each Discover query
+ and restore it on Back
+
+Discover wrote `_q` (query and app filters) to the URL with replace and
+read it only once on start, so a new query never added a history entry
+and Back left Discover.
+
+Write `_q` with push when the query or the app filters change, and keep
+replace for the first write. Skip the write when the state already
+matches the URL, so state restored from the URL does not add an entry
+and Forward keeps working. On a URL change (Back/Forward), apply `_q`
+to the query string and filter manager services, which re-runs the
+search.
+
+Loading a saved search is not a user change: flush its URL update with
+replace so it does not add a separate entry.
+
+Resolves #13364
+
+Signed-off-by: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+---
+ .../state_sync/connect_to_query_state.test.ts | 82 +++++++++++++++++++
+ .../state_sync/connect_to_query_state.ts      | 48 ++++++++++-
+ .../view_components/utils/use_search.ts       |  2 +
+ 3 files changed, 130 insertions(+), 2 deletions(-)
+
+diff --git a/src/plugins/data/public/query/state_sync/connect_to_query_state.test.ts b/src/plugins/data/public/query/state_sync/connect_to_query_state.test.ts
+index 76d3370a1439..38aea959650c 100644
+--- a/src/plugins/data/public/query/state_sync/connect_to_query_state.test.ts
++++ b/src/plugins/data/public/query/state_sync/connect_to_query_state.test.ts
+@@ -343,6 +343,88 @@ describe('connect_storage_to_query_state', () => {
+     // App filters should NOT be cleared because we're syncing GLOBAL_STATE
+     expect(filterManager.getAppFilters().length).toBe(2);
+   });
++
++  describe('browser history', () => {
++    const q2: Query = { query: 'count is more than 100', language: 'kuery' };
++    // url updates are flushed in a microtask
++    const flushUrl = () => new Promise((resolve) => setTimeout(resolve, 0));
++    // the mocked window.location does not follow history.back(), so traverse like the browser does
++    const traverseTo = (url: string) => {
++      window.history.replaceState(null, '', url);
++      window.dispatchEvent(new PopStateEvent('popstate', { state: null }));
++    };
++    let stopSync: (() => void) | undefined;
++
++    beforeEach(() => {
++      // the URL is kept between tests, and history reads it once on creation
++      window.history.replaceState(null, '', '/');
++      history = createBrowserHistory();
++      osdUrlStateStorage = createOsdUrlStateStorage({ useHash: false, history });
++      stopSync = connectStorageToQueryState(queryServiceStart, osdUrlStateStorage, {
++        filters: FilterStateStore.APP_STATE,
++        query: true,
++      });
++    });
++
++    afterEach(() => {
++      stopSync?.();
++    });
++
++    test('initializing the URL state does not add a history entry', async () => {
++      const length = window.history.length;
++      await flushUrl();
++
++      expect(osdUrlStateStorage.get('_q')).not.toBeNull();
++      expect(window.history.length).toBe(length);
++    });
++
++    test('a query change adds one history entry and is not applied twice', async () => {
++      await flushUrl();
++      const length = window.history.length;
++      queryChangeTriggered.mockClear();
++
++      queryString.setQuery(q1);
++      await flushUrl();
++
++      expect(window.history.length).toBe(length + 1);
++      expect(queryChangeTriggered).toHaveBeenCalledTimes(1);
++    });
++
++    test('Back restores the previous query without adding a history entry', async () => {
++      queryString.setQuery(q1);
++      await flushUrl();
++      const q1Url = window.location.href;
++      queryString.setQuery(q2);
++      await flushUrl();
++      const q2Url = window.location.href;
++      const length = window.history.length;
++
++      traverseTo(q1Url);
++      await flushUrl();
++      expect(queryString.getQuery()).toEqual(q1);
++      expect(window.location.href).toBe(q1Url);
++      expect(window.history.length).toBe(length);
++
++      traverseTo(q2Url);
++      await flushUrl();
++      expect(queryString.getQuery()).toEqual(q2);
++      expect(window.history.length).toBe(length);
++    });
++
++    test('Back restores the previous app filters', async () => {
++      filterManager.setFilters([aF1]);
++      await flushUrl();
++      const oneFilterUrl = window.location.href;
++      filterManager.setFilters([aF1, aF2]);
++      await flushUrl();
++
++      traverseTo(oneFilterUrl);
++      await flushUrl();
++      expect(filterManager.getAppFilters()).toHaveLength(1);
++      expect(filterManager.getAppFilters()[0].query).toEqual(aF1.query);
++      expect(window.location.href).toBe(oneFilterUrl);
++    });
++  });
+ });
+ 
+ describe('connect_to_global_state', () => {
+diff --git a/src/plugins/data/public/query/state_sync/connect_to_query_state.ts b/src/plugins/data/public/query/state_sync/connect_to_query_state.ts
+index ef482aea7ba4..7f08bd446cc1 100644
+--- a/src/plugins/data/public/query/state_sync/connect_to_query_state.ts
++++ b/src/plugins/data/public/query/state_sync/connect_to_query_state.ts
+@@ -37,7 +37,14 @@ import {
+ } from '../../../../opensearch_dashboards_utils/public';
+ import { QuerySetup, QueryStart } from '../query_service';
+ import { QueryState, QueryStateChange } from './types';
+-import { FilterStateStore, COMPARE_ALL_OPTIONS, compareFilters, Query } from '../../../common';
++import {
++  FilterStateStore,
++  COMPARE_ALL_OPTIONS,
++  compareFilters,
++  Filter,
++  isFilterPinned,
++  Query,
++} from '../../../common';
+ import { validateTimeRange } from '../timefilter';
+ 
+ export interface ISyncConfig {
+@@ -56,6 +63,17 @@ export interface ISyncConfig {
+   skipAppFiltersFromMemory?: boolean;
+ }
+ 
++const getUnpinnedFilters = (filters?: Filter[]) =>
++  (filters ?? []).filter((f) => !isFilterPinned(f));
++
++// the URL drops undefined properties, so compare queries the way they are stored
++const isSameQuery = (a?: Query, b?: Query) =>
++  _.isEqual(JSON.parse(JSON.stringify(a ?? null)), JSON.parse(JSON.stringify(b ?? null)));
++
++const isSameQueryState = (a: QueryState, b: QueryState) =>
++  isSameQuery(a.query, b.query) &&
++  compareFilters(getUnpinnedFilters(a.filters), getUnpinnedFilters(b.filters), COMPARE_ALL_OPTIONS);
++
+ /**
+  * Helper function to sync up filter and query services in data plugin
+  * with a URL state storage so plugins can persist the app filter and query
+@@ -147,10 +165,36 @@ export const connectStorageToQueryState = (
+             })
+           )
+           .subscribe((newState) => {
++            const urlState = osdUrlStateStorage.get<QueryState>('_q');
++            if (urlState && isSameQueryState(urlState, newState)) return;
++
++            // each new query or filter set is a history entry, so Back restores the previous one
+             osdUrlStateStorage.set('_q', newState, {
+-              replace: true,
++              replace: !urlState,
+             });
+           }),
++        // browser Back/Forward changes `_q` without going through the services
++        osdUrlStateStorage.change$<QueryState>('_q').subscribe((urlState) => {
++          if (!urlState) return;
++
++          if (
++            syncConfig.query &&
++            urlState.query &&
++            !isSameQuery(urlState.query, queryString.getQuery())
++          ) {
++            queryString.setQuery(_.cloneDeep(urlState.query), false, false);
++          }
++
++          const urlAppFilters = getUnpinnedFilters(urlState.filters);
++          if (
++            !compareFilters(urlAppFilters, filterManager.getAppFilters(), {
++              ...COMPARE_ALL_OPTIONS,
++              state: false,
++            })
++          ) {
++            filterManager.setAppFilters(_.cloneDeep(urlAppFilters));
++          }
++        }),
+       ];
+ 
+       return () => {
+diff --git a/src/plugins/discover/public/application/view_components/utils/use_search.ts b/src/plugins/discover/public/application/view_components/utils/use_search.ts
+index 390e5c4b06b5..c99f3562b45c 100644
+--- a/src/plugins/discover/public/application/view_components/utils/use_search.ts
++++ b/src/plugins/discover/public/application/view_components/utils/use_search.ts
+@@ -661,6 +661,8 @@ export const useSearch = (services: DiscoverViewServices) => {
+         filterManager.setAppFilters(actualFilters);
+       }
+       data.query.queryString.setQuery(query);
++      // loading a saved search is not a user change, so it must not add a history entry
++      osdUrlStateStorage.flush({ replace: true });
+       // Update local storage after loading saved search
+       data.query.queryString.getLanguageService().setUserQueryLanguage(query.language);
+       data.query.queryString.getInitialQueryByLanguage(query.language);
+
+From e3bec1ee32fe094afc083be6500950d860304585 Mon Sep 17 00:00:00 2001
+From: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:19:38 +0100
+Subject: [PATCH 2/2] Add changelog fragment for #13367
+
+Signed-off-by: Dmytro Alieksieiev <1865999+dragoangel@users.noreply.github.com>
+---
+ changelogs/fragments/13367.yml | 2 ++
+ 1 file changed, 2 insertions(+)
+ create mode 100644 changelogs/fragments/13367.yml
+
+diff --git a/changelogs/fragments/13367.yml b/changelogs/fragments/13367.yml
+new file mode 100644
+index 000000000000..2eaa7aabc4ec
+--- /dev/null
++++ b/changelogs/fragments/13367.yml
+@@ -0,0 +1,2 @@
++fix:
++- Add a browser history entry for each Discover query and filter change, and restore it on Back and Forward ([#13367](https://github.com/opensearch-project/OpenSearch-Dashboards/pull/13367))
